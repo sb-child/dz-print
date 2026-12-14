@@ -6,6 +6,26 @@
 //!
 //! 参数见 `--help`。
 //!
+//! # 打印头参数
+//!
+//! 连接打印机会查询打印头点数和 DPI，并通过 Typst 的 `sys.inputs` 暴露：
+//!
+//! | 键           | 类型   | 含义           |
+//! | ------------ | ------ | -------------- |
+//! | `head_dots`  | int    | 打印头点数     |
+//! | `dpi`        | int    | 打印头 DPI     |
+//! | `head_width` | length | 打印头物理宽度 |
+//!
+//! 三个键一定同时存在；设备没有上报有效 DPI 时直接报错，不会退回默认宽度。
+//! 文档里建议给 typst.app 预览留一个默认值：
+//!
+//! ```typst
+//! #let head_width = sys.inputs.at("head_width", default: 48mm)
+//! #set page(width: head_width, height: auto, margin: (top: 5mm, bottom: 5mm, left: 0mm, right: 0mm))
+//! ```
+//!
+//! 渲染始终把整页缩放到打印头点数：页面比打印头宽会被缩小，比打印头窄会被放大。
+//!
 //! # 每页覆盖设置
 //!
 //! 在文档里放 `metadata` 并打上 `<print-settings>` 标签，就可以覆盖命令行参数：
@@ -34,11 +54,14 @@ use anyhow::Context as _;
 use clap::Parser;
 use common::{
     PrintArgs, PrintSettings,
-    printer::{PrintPage, print_page},
-    typst::{self, PageSettings, TypstWorld, compile, render_bitmap},
+    printer::{PrintPage, PrinterInfo, print_page},
+    typst::{self, FontSet, PageSettings, TypstWorld, compile, render_bitmap},
 };
 use dz_print::frontend::Device;
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use typst_layout::PagedDocument;
@@ -66,19 +89,34 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
-    // 编译在连接打印机之前完成，语法 / 布局错误不会白白占着设备。
+    // 字体和包缓存不依赖设备，可以提前准备；编译需要打印头参数，放到连接后。
     let fonts = common::typst::load_fonts(&cli.font)?;
     let package_cache = tempfile::tempdir().context("创建 Typst 包缓存目录失败")?;
-    let root = cli
-        .document
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
+    let root = cli.document.parent().unwrap_or_else(|| Path::new("."));
+    let args = cli.print.clone();
+
+    common::with_device(&args, async |dev, info| {
+        print_connected(dev, info, &cli, fonts, root, package_cache.path()).await
+    })
+    .await
+}
+
+async fn print_connected(
+    dev: &Device,
+    info: &PrinterInfo,
+    cli: &Cli,
+    fonts: FontSet,
+    root: &Path,
+    package_cache: &Path,
+) -> anyhow::Result<()> {
+    let inputs = typst::printer_inputs(info.head_dots, info.dpi)?;
     let world = TypstWorld::new(
         root,
         &cli.document,
         fonts.fonts,
         fonts.book,
-        package_cache.path(),
+        inputs,
+        package_cache,
     )?;
     let doc = compile(&world)?;
 
@@ -87,11 +125,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         info!(pages = overrides.len(), "found <print-settings> overrides");
     }
 
-    let args = cli.print.clone();
-    common::with_device(&args, async |dev, info| {
-        print_document(dev, info.head_dots, &cli.print, &doc, &overrides).await
-    })
-    .await
+    print_document(dev, info.head_dots, &cli.print, &doc, &overrides).await
 }
 
 async fn print_document(
@@ -145,6 +179,10 @@ mod tests {
     use tempfile::{TempDir, tempdir};
 
     fn test_world(path: &std::path::Path) -> (TypstWorld, TempDir) {
+        test_world_with_inputs(path, Dict::new())
+    }
+
+    fn test_world_with_inputs(path: &std::path::Path, inputs: Dict) -> (TypstWorld, TempDir) {
         let fonts = common::typst::load_fonts(&[]).unwrap();
         let cache = tempdir().unwrap();
         let world = TypstWorld::new(
@@ -152,6 +190,7 @@ mod tests {
             path,
             fonts.fonts,
             fonts.book,
+            inputs,
             cache.path(),
         )
         .unwrap();
@@ -258,6 +297,62 @@ mod tests {
 
         let pixmap = common::typst::render_page(&doc.pages()[0], 576).unwrap();
         assert_eq!(pixmap.width(), 576);
+    }
+
+    #[test]
+    fn sys_inputs_controls_page_width() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("doc.typ");
+        std::fs::write(
+            &path,
+            "#set page(width: sys.inputs.head_width, height: 10mm)\nwidth\n",
+        )
+        .unwrap();
+
+        // 同一份源码在不同 DPI 下必须得到不同的物理宽度。
+        for (dpi, expected_mm) in [(300, 48.768), (203, 72.071)] {
+            let inputs = typst::printer_inputs(576, Some(dpi)).unwrap();
+            let (world, _cache) = test_world_with_inputs(&path, inputs);
+            let doc = compile(&world).unwrap();
+            let width_mm = doc.pages()[0].frame.size().x.to_mm();
+            assert!(
+                (width_mm - expected_mm).abs() < 0.001,
+                "dpi {dpi}: {width_mm}"
+            );
+        }
+    }
+
+    #[test]
+    fn sys_inputs_default_works_without_inputs() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("doc.typ");
+        std::fs::write(
+            &path,
+            "#set page(width: sys.inputs.at(\"head_width\", default: 48mm), height: 10mm)\nwidth\n",
+        )
+        .unwrap();
+
+        let (world, _cache) = test_world(&path);
+        let doc = compile(&world).unwrap();
+        let width_mm = doc.pages()[0].frame.size().x.to_mm();
+        assert!((width_mm - 48.0).abs() < 0.001, "{width_mm}");
+    }
+
+    #[test]
+    fn bundled_templates_compile() {
+        for name in ["pages.typ", "ticket_template.typ"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("test")
+                .join(name);
+
+            // 预览（无 inputs）和真实打印（注入打印头参数）都要能编译。
+            let (world, _cache) = test_world(&path);
+            compile(&world).unwrap_or_else(|error| panic!("{name} preview: {error:#}"));
+
+            let inputs = typst::printer_inputs(576, Some(300)).unwrap();
+            let (world, _cache) = test_world_with_inputs(&path, inputs);
+            compile(&world).unwrap_or_else(|error| panic!("{name} printer: {error:#}"));
+        }
     }
 
     #[test]

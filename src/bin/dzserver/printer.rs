@@ -36,6 +36,8 @@ const IDLE_RECONNECT_WINDOW: Duration = CONNECT_TIMEOUT;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrinterProfile {
     pub head_dots: u16,
+    /// 设备上报的 DPI；Typst 任务需要它来换算打印头物理宽度。
+    pub dpi: Option<u16>,
 }
 
 pub struct PrinterWorker {
@@ -157,9 +159,10 @@ impl PrinterWorker {
             }
         }
 
-        // 排队期间设备可能被换掉；位图是按渲染时的打印头宽度生成的，宽度
-        // 不一致时不能直接打印，否则会按错误宽度出纸。作废当前 job，设备
-        // 保持连接，后面的 job 会用新发布的 profile 重新渲染。
+        // 排队期间设备可能被换掉；位图是按渲染时的打印头点数生成的，Typst
+        // 文档还会用 DPI 换算物理宽度。参数不一致时不能直接打印，否则会按
+        // 错误尺寸出纸。作废当前 job，设备保持连接，后面的 job 会用新发布的
+        // profile 重新渲染。
         let Some(profile) = *self.profile_tx.borrow() else {
             error!(job = %job_label(id), "printer profile is missing after a successful connect");
             self.store.finish_failed(
@@ -173,18 +176,15 @@ impl PrinterWorker {
             );
             return;
         };
-        if profile.head_dots != job.head_dots {
+        if let Some(failure) = profile_mismatch(job.head_dots, job.typst_profile, profile) {
             warn!(
                 job = %job_label(id),
-                rendered = job.head_dots,
-                connected = profile.head_dots,
-                "printer head size changed while the job was queued; failing this job"
+                rendered_head_dots = job.head_dots,
+                ?job.typst_profile,
+                connected = ?profile,
+                "printer profile changed while the job was queued; failing this job"
             );
-            self.store.finish_failed(
-                id,
-                head_dots_changed(job.head_dots, profile.head_dots),
-                None,
-            );
+            self.store.finish_failed(id, failure, None);
             return;
         }
 
@@ -337,8 +337,11 @@ impl PrinterWorker {
                 Ok(Ok(())) => match query_info(&dev, self.config.recv_timeout).await {
                     Ok(printer_info) => {
                         printer_info.log_connected();
-                        let head_dots = printer_info.head_dots;
-                        let _ = self.profile_tx.send(Some(PrinterProfile { head_dots }));
+                        let profile = PrinterProfile {
+                            head_dots: printer_info.head_dots,
+                            dpi: printer_info.dpi,
+                        };
+                        let _ = self.profile_tx.send(Some(profile));
                         self.device = Some(dev);
                         self.sent_settings = None;
                         return true;
@@ -461,6 +464,43 @@ fn head_dots_changed(rendered: u16, connected: u16) -> JobFailure {
         FailureReason::Internal,
         format!(
             "打印头点数在排队期间发生变化（渲染时 {rendered}，打印时 {connected}），请重新提交"
+        ),
+    )
+}
+
+/// 渲染结果和当前打印机是否兼容。
+///
+/// image 任务只依赖点数；Typst 任务还依赖 DPI（文档里的 `head_width`）。
+fn profile_mismatch(
+    job_head_dots: u16,
+    job_typst_profile: Option<PrinterProfile>,
+    profile: PrinterProfile,
+) -> Option<JobFailure> {
+    if profile.head_dots != job_head_dots {
+        return Some(head_dots_changed(job_head_dots, profile.head_dots));
+    }
+    let rendered = job_typst_profile?;
+    (rendered != profile).then(|| profile_changed(rendered, profile))
+}
+
+/// 排队期间 DPI 变化时生成的失败；点数变化由 [`head_dots_changed`] 处理。
+///
+/// Typst 文档的物理尺寸依赖 DPI，换设备后旧位图不能直接打。
+fn profile_changed(rendered: PrinterProfile, connected: PrinterProfile) -> JobFailure {
+    let dpi = |profile: PrinterProfile| {
+        profile
+            .dpi
+            .map_or_else(|| "未知".to_owned(), |dpi| dpi.to_string())
+    };
+    JobFailure::new(
+        FailureStage::Print,
+        FailureReason::Internal,
+        format!(
+            "打印头参数在排队期间发生变化（渲染时 {} 点 / DPI {}，打印时 {} 点 / DPI {}），请重新提交",
+            rendered.head_dots,
+            dpi(rendered),
+            connected.head_dots,
+            dpi(connected),
         ),
     )
 }
@@ -617,7 +657,10 @@ mod tests {
             PrinterWorker::new(tm.clone(), cli.print, JobStore::new(), job_rx, profile_tx);
         worker
             .profile_tx
-            .send(Some(PrinterProfile { head_dots: 576 }))
+            .send(Some(PrinterProfile {
+                head_dots: 576,
+                dpi: Some(300),
+            }))
             .unwrap();
 
         // 断开后 profile 必须回到 None：下次连上的可能是别的打印机。
@@ -635,5 +678,59 @@ mod tests {
         assert_eq!(failure.reason, FailureReason::Internal);
         assert!(failure.message.contains("576"));
         assert!(failure.message.contains("384"));
+    }
+
+    #[test]
+    fn profile_mismatch_only_rejects_dpi_for_typst() {
+        let rendered = PrinterProfile {
+            head_dots: 576,
+            dpi: Some(300),
+        };
+        let same_dots = |dpi| PrinterProfile {
+            head_dots: 576,
+            dpi,
+        };
+
+        // 相同快照放行。
+        assert!(profile_mismatch(576, Some(rendered), rendered).is_none());
+
+        // image 任务（None）只核对点数，DPI 变化或缺失都不影响。
+        assert!(profile_mismatch(576, None, same_dots(Some(203))).is_none());
+        assert!(profile_mismatch(576, None, same_dots(None)).is_none());
+
+        // Typst 任务的 DPI 变化、或者变成未知，都必须拒绝。
+        assert!(profile_mismatch(576, Some(rendered), same_dots(Some(203))).is_some());
+        assert!(profile_mismatch(576, Some(rendered), same_dots(None)).is_some());
+
+        // 点数变化优先按打印头宽度报错。
+        let failure = profile_mismatch(
+            576,
+            Some(rendered),
+            PrinterProfile {
+                head_dots: 384,
+                dpi: Some(300),
+            },
+        )
+        .unwrap();
+        assert!(failure.message.contains("576"));
+        assert!(failure.message.contains("384"));
+    }
+
+    #[test]
+    fn a_changed_dpi_is_a_failure_with_both_values() {
+        let failure = profile_changed(
+            PrinterProfile {
+                head_dots: 576,
+                dpi: Some(300),
+            },
+            PrinterProfile {
+                head_dots: 576,
+                dpi: Some(203),
+            },
+        );
+        assert_eq!(failure.stage, FailureStage::Print);
+        assert_eq!(failure.reason, FailureReason::Internal);
+        assert!(failure.message.contains("300"));
+        assert!(failure.message.contains("203"));
     }
 }

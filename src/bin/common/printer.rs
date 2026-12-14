@@ -4,8 +4,9 @@
 
 //! 打印机连上之后的公共逻辑：查询设备信息、逐页打印。
 //!
-//! 只有打印头点数是必需的（渲染需要它）；设备名、版本、DPI、纸宽都是
-//! 展示信息，查询失败只 `warn!`，不影响打印。
+//! 打印头点数是所有打印都必需的（渲染需要它）；设备名、版本、纸宽查询失败
+//! 只 `warn!`，不影响打印。Typst 打印额外要求有效 DPI（用来换算打印头物理
+//! 宽度），缺失时由调用方报错；image 不受影响。
 
 use super::PrintSettings;
 use dz_print::{
@@ -81,7 +82,8 @@ pub async fn query_info(dev: &Device, timeout: Duration) -> anyhow::Result<Print
     let deadline = tokio::time::Instant::now() + timeout;
     let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
 
-    // 只有纸宽 / 打印头点数是必需的：渲染要靠它算缩放宽度。
+    // 只有纸宽 / 打印头点数是必需的：渲染要靠它算缩放宽度。DPI 在这里
+    // 仍然是 best-effort，是否必须由调用方决定（Typst 打印要求非空）。
     let width = match recv_optional::<resp::print_width::PrintWidth>(
         dev,
         resp::print_width::CMD,
@@ -131,6 +133,14 @@ pub async fn query_info(dev: &Device, timeout: Duration) -> anyhow::Result<Print
     let dpi = recv_optional::<resp::dpi::Dpi>(dev, resp::dpi::CMD, remaining())
         .await
         .map(|dpi| dpi.dpi);
+    // 0 无法换算打印头物理宽度，按“未知”处理，Typst 任务会据此报错。
+    let dpi = match dpi {
+        Some(0) => {
+            warn!("设备回报的 DPI 为 0，按未知处理");
+            None
+        }
+        other => other,
+    };
 
     Ok(PrinterInfo {
         device_name,

@@ -30,6 +30,7 @@ use typst::{
     diag::{FileError, FileResult},
     foundations::{Bytes, Datetime, Dict, Label, Selector, Value},
     introspection::Introspector as _,
+    layout::{Abs, Length},
     syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot, package::PackageSpec},
     text::{Font, FontBook},
     utils::{LazyHash, PicoStr},
@@ -67,6 +68,7 @@ impl TypstWorld {
         main: impl AsRef<Path>,
         fonts: Vec<Font>,
         book: FontBook,
+        inputs: Dict,
         package_cache: impl AsRef<Path>,
     ) -> anyhow::Result<Self> {
         let root = root
@@ -112,7 +114,7 @@ impl TypstWorld {
             .with_context(|| format!("解析包缓存目录 {} 失败", package_cache.display()))?;
 
         Ok(Self {
-            library: LazyHash::new(Library::builder().build()),
+            library: LazyHash::new(Library::builder().with_inputs(inputs).build()),
             book: LazyHash::new(book),
             main,
             main_source,
@@ -193,6 +195,27 @@ impl World for TypstWorld {
         let now = Local::now();
         Datetime::from_ymd(now.year(), now.month() as u8, now.day() as u8)
     }
+}
+
+/// 构造通过 `sys.inputs` 暴露给文档的打印头参数。
+///
+/// 三个键一定同时存在：`head_dots`（int）、`dpi`（int）和 `head_width`
+/// （length，打印头物理宽度）。`dpi` 无效时直接返回错误，不会注入半套参数。
+pub fn printer_inputs(head_dots: u16, dpi: Option<u16>) -> anyhow::Result<Dict> {
+    let dpi = dpi
+        .filter(|dpi| *dpi != 0)
+        .ok_or_else(|| anyhow!("无法确定打印头 DPI，无法计算打印头宽度"))?;
+    ensure!(head_dots > 0, "打印头点数为 0，无法计算打印头宽度");
+
+    let head_width_mm = f64::from(head_dots) / f64::from(dpi) * 25.4;
+    let mut inputs = Dict::new();
+    inputs.insert("head_dots".into(), Value::Int(i64::from(head_dots)));
+    inputs.insert("dpi".into(), Value::Int(i64::from(dpi)));
+    inputs.insert(
+        "head_width".into(),
+        Value::Length(Length::from(Abs::mm(head_width_mm))),
+    );
+    Ok(inputs)
 }
 
 pub fn compile(world: &TypstWorld) -> anyhow::Result<PagedDocument> {
@@ -589,12 +612,38 @@ mod tests {
 
         let cache = tempfile::tempdir().unwrap();
         let fonts = font_set();
-        let world =
-            TypstWorld::new(root.path(), &main, fonts.fonts, fonts.book, cache.path()).unwrap();
+        let world = TypstWorld::new(
+            root.path(),
+            &main,
+            fonts.fonts,
+            fonts.book,
+            Dict::new(),
+            cache.path(),
+        )
+        .unwrap();
 
         let vpath = VirtualPath::new("/evil").unwrap();
         let id = FileId::unique(RootedPath::new(VirtualRoot::Project, vpath));
         assert!(matches!(world.file(id), Err(FileError::AccessDenied)));
+    }
+
+    #[test]
+    fn printer_inputs_require_valid_dpi() {
+        assert!(printer_inputs(576, None).is_err());
+        assert!(printer_inputs(576, Some(0)).is_err());
+        assert!(printer_inputs(0, Some(300)).is_err());
+    }
+
+    #[test]
+    fn printer_inputs_expose_head_width() {
+        let inputs = printer_inputs(576, Some(300)).unwrap();
+        assert!(matches!(inputs.get("head_dots").unwrap(), Value::Int(576)));
+        assert!(matches!(inputs.get("dpi").unwrap(), Value::Int(300)));
+
+        let Value::Length(width) = inputs.get("head_width").unwrap() else {
+            panic!("head_width 不是 length");
+        };
+        assert!((width.abs.to_mm() - 48.768).abs() < 0.001);
     }
 
     #[test]

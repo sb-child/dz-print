@@ -1,4 +1,5 @@
-#set page(width: 48mm, height: auto, margin: (top: 5mm, bottom: 5mm, left: 0mm, right: 0mm))
+#let head_width = sys.inputs.at("head_width", default: 48mm)
+#set page(width: head_width, height: auto, margin: (top: 5mm, bottom: 5mm, left: 0mm, right: 0mm))
 #set text(font: "Unifont", size: 8pt)
 #show math.equation: set text(font: "UnifontExMono")
 #let ufex(body) = {
@@ -21,14 +22,14 @@
 - unreachable!(\"炸了炸了，但我不知道怎么修\")
 = 57mm 小票纸示例
 - 打印头参数
-  - 宽度: 48mm
-  - 像素数: 576
+  - 宽度: #head_width
+  - 像素数: #sys.inputs.at("head_dots", default: 576)
 - 打印纸参数
   - 宽度: 57mm
 - 打印机型号: DP27P
 = Typst 要求
-- 高度和页数不限，宽度必须等于 48mm
-  - 推荐设置 `#set page(width: 48mm, height: auto, margin: (top: 5mm, bottom: 5mm, left: 0mm, right: 0mm))`
+- 高度和页数不限，宽度应等于打印头宽度 `head_width`（默认 48mm）
+  - 推荐设置 `#set page(width: head_width, height: auto, margin: (top: 5mm, bottom: 5mm, left: 0mm, right: 0mm))`
 - 目前仅内置 Unifont 和 UnifontExMono 字体，其中 UnifontExMono 字体支持渲染数学公式
   - 推荐设置 `#set text(font: "Unifont", size: 8pt)`
   - 还有 `#show math.equation: set text(font: "UnifontExMono")`

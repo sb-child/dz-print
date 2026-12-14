@@ -55,6 +55,10 @@ cargo run --bin dzprint_typst -- /tmp/doc.typ --font /usr/share/fonts/truetype/n
 
 文档里可以用 `<print-settings>` 逐页覆盖纸张 / 浓度 / 速度等参数，字段见该 bin 的模块注释。
 
+打印头点数、DPI 和物理宽度通过 Typst 的 `sys.inputs` 暴露（`head_dots` / `dpi` / `head_width`），
+文档可以写 `#set page(width: sys.inputs.at("head_width", default: 48mm), ...)`，不再需要写死 48mm。
+Typst 打印要求设备回报有效 DPI；查不到时任务会直接失败，`default: 48mm` 只用于 typst.app 等外部预览。
+
 ### 打印服务器：`dzserver`
 
 ```bash

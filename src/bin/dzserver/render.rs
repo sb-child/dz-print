@@ -32,6 +32,11 @@ pub struct RenderedJob {
     ///
     /// 排队期间如果换了一台打印头宽度不同的打印机，这份位图不能直接打。
     pub head_dots: u16,
+    /// Typst 任务渲染时使用的完整设备参数；image 任务为 `None`。
+    ///
+    /// Typst 文档可以通过 `sys.inputs` 读取 DPI / 打印头宽度；即使点数相同，
+    /// DPI 变了物理尺寸也会变，所以打印前还要核对这一份快照。
+    pub typst_profile: Option<PrinterProfile>,
     pub cancel: CancellationToken,
 }
 
@@ -91,6 +96,7 @@ impl JobSpec {
                     pages,
                     repeats,
                     head_dots: profile.head_dots,
+                    typst_profile: None,
                     cancel,
                 })
             }
@@ -104,7 +110,7 @@ impl JobSpec {
                 let pages = render_typst(TypstRender {
                     temp_root: temp.path(),
                     tar: &tar,
-                    head_dots: profile.head_dots,
+                    profile,
                     args,
                     fonts,
                     package_cache,
@@ -116,6 +122,7 @@ impl JobSpec {
                     pages,
                     repeats,
                     head_dots: profile.head_dots,
+                    typst_profile: Some(profile),
                     cancel,
                 })
             }
@@ -154,7 +161,7 @@ fn render_image(
 struct TypstRender<'a> {
     temp_root: &'a Path,
     tar: &'a Path,
-    head_dots: u16,
+    profile: PrinterProfile,
     args: &'a PrintArgs,
     fonts: &'a typst::FontSet,
     package_cache: &'a Path,
@@ -165,13 +172,15 @@ fn render_typst(input: TypstRender<'_>) -> anyhow::Result<Vec<PrintPage>> {
     let TypstRender {
         temp_root,
         tar,
-        head_dots,
+        profile,
         args,
         fonts,
         package_cache,
         cancel,
     } = input;
     ensure!(!cancel.is_cancelled(), "job cancelled");
+    // DPI 缺失时尽早失败，不浪费 tar 解包和渲染。
+    let inputs = typst::printer_inputs(profile.head_dots, profile.dpi)?;
 
     let doc_dir = temp_root.join("doc");
     std::fs::create_dir_all(&doc_dir)
@@ -187,6 +196,7 @@ fn render_typst(input: TypstRender<'_>) -> anyhow::Result<Vec<PrintPage>> {
         &main,
         fonts.fonts.clone(),
         fonts.book.clone(),
+        inputs,
         package_cache,
     )?;
     let doc = typst::compile(&world)?;
@@ -204,7 +214,7 @@ fn render_typst(input: TypstRender<'_>) -> anyhow::Result<Vec<PrintPage>> {
             settings.apply_to(&mut page_args);
         }
 
-        let bitmap = typst::render_bitmap(page, head_dots, page_args.raster.into())?;
+        let bitmap = typst::render_bitmap(page, profile.head_dots, page_args.raster.into())?;
         info!(
             page = page_no,
             width = bitmap.width(),
@@ -287,7 +297,10 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let rendered = job
             .render(
-                PrinterProfile { head_dots: 576 },
+                PrinterProfile {
+                    head_dots: 576,
+                    dpi: Some(300),
+                },
                 &print_args(),
                 &fonts(),
                 cache.path(),
@@ -297,6 +310,7 @@ mod tests {
 
         assert_eq!(rendered.pages.len(), 1);
         assert_eq!(rendered.pages[0].bitmap.width(), 2);
+        assert_eq!(rendered.typst_profile, None);
     }
 
     #[test]
@@ -326,7 +340,10 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let rendered = job
             .render(
-                PrinterProfile { head_dots: 576 },
+                PrinterProfile {
+                    head_dots: 576,
+                    dpi: Some(300),
+                },
                 &print_args(),
                 &fonts(),
                 cache.path(),
@@ -335,6 +352,17 @@ mod tests {
             .unwrap();
 
         assert_eq!(rendered.pages.len(), 3);
+        assert_eq!(
+            rendered.typst_profile,
+            Some(PrinterProfile {
+                head_dots: 576,
+                dpi: Some(300),
+            })
+        );
+        assert_eq!(
+            rendered.head_dots,
+            rendered.typst_profile.unwrap().head_dots
+        );
         assert!(rendered.pages[0].bitmap.width() <= 576);
         assert!(rendered.pages[0].bitmap.width() > 0);
 
@@ -350,5 +378,71 @@ mod tests {
             Some(DarknessSetting::Darkness11)
         );
         assert_eq!(rendered.pages[2].rle, RleMode::Bits6XOnly);
+    }
+
+    fn typst_job(source: &[u8]) -> JobSpec {
+        let temp = tempfile::tempdir().unwrap();
+        let tar_path = temp.path().join("input.tar");
+
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(source.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "main.typ", source)
+            .unwrap();
+        std::fs::write(&tar_path, builder.into_inner().unwrap()).unwrap();
+
+        JobSpec::Typst {
+            id: [3; 16],
+            temp,
+            tar: tar_path,
+            repeats: 0,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    #[test]
+    fn typst_job_uses_sys_inputs() {
+        let job = typst_job(b"#set page(width: sys.inputs.head_width, height: 10mm)\nwidth\n");
+        let cache = tempfile::tempdir().unwrap();
+        let rendered = job
+            .render(
+                PrinterProfile {
+                    head_dots: 576,
+                    dpi: Some(300),
+                },
+                &print_args(),
+                &fonts(),
+                cache.path(),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+
+        assert_eq!(rendered.pages.len(), 1);
+        let width = rendered.pages[0].bitmap.width();
+        assert!(width > 0 && width <= 576, "rendered {width} px");
+    }
+
+    #[test]
+    fn typst_job_requires_dpi() {
+        let job = typst_job(b"#set page(width: 20mm, height: 10mm)\nx\n");
+        let cache = tempfile::tempdir().unwrap();
+        let error = job
+            .render(
+                PrinterProfile {
+                    head_dots: 576,
+                    dpi: None,
+                },
+                &print_args(),
+                &fonts(),
+                cache.path(),
+                &CancellationToken::new(),
+            )
+            .unwrap_err();
+
+        assert!(error.to_string().contains("DPI"), "{error}");
     }
 }
