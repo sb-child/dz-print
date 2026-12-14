@@ -102,7 +102,7 @@ fn truncated_returns_none() {
 
 /// `#[deku]` 字段读取必须按类型（模式）走，不能全用 Auto 逻辑。
 #[test]
-fn deku_reader_uses_mode() {
+fn de1ku_reader_uses_mode() {
     use super::{VarAuto, VarC0Be16, VarFixed2, VarFixed3};
     use deku::{DekuReader, reader::Reader};
     use std::io::Cursor;
@@ -112,21 +112,21 @@ fn deku_reader_uses_mode() {
     let mut reader = Reader::new(&mut cursor);
     let v = VarFixed3::from_reader_with_ctx(&mut reader, ()).unwrap();
     assert_eq!(v.get(), 20_000);
-    assert!(reader.end());
+    assert_eq!(reader.try_end(), Ok(true));
 
     // C0Be16: `0xC0` 是独立标志，后两个字节才是值
     let mut cursor = Cursor::new([0xC0, 0x12, 0x34]);
     let mut reader = Reader::new(&mut cursor);
     let v = VarC0Be16::from_reader_with_ctx(&mut reader, ()).unwrap();
     assert_eq!(v.get(), 0x1234);
-    assert!(reader.end());
+    assert_eq!(reader.try_end(), Ok(true));
 
     // Fixed2: 固定 2 字节
     let mut cursor = Cursor::new([0xC0, 0x4E]);
     let mut reader = Reader::new(&mut cursor);
     let v = VarFixed2::from_reader_with_ctx(&mut reader, ()).unwrap();
     assert_eq!(v.get(), 0x4E);
-    assert!(reader.end());
+    assert_eq!(reader.try_end(), Ok(true));
 
     // Fixed2 不接受 1 字节
     let mut cursor = Cursor::new([0x4E]);
@@ -138,13 +138,13 @@ fn deku_reader_uses_mode() {
     let mut reader = Reader::new(&mut cursor);
     let v = VarAuto::from_reader_with_ctx(&mut reader, ()).unwrap();
     assert_eq!(v.get(), 0x4E);
-    assert!(reader.end());
+    assert_eq!(reader.try_end(), Ok(true));
 
     let mut cursor = Cursor::new([0xC0, 0x4E]);
     let mut reader = Reader::new(&mut cursor);
     let v = VarAuto::from_reader_with_ctx(&mut reader, ()).unwrap();
     assert_eq!(v.get(), 0x4E);
-    assert!(reader.end());
+    assert_eq!(reader.try_end(), Ok(true));
 }
 
 #[test]
