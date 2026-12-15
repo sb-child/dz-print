@@ -8,7 +8,7 @@ homepage = "https://github.com/sb-child/dz-print"
 license = "MPL-2.0"
 
 [dependencies]
-btleplug = "0.13.5"
+btleplug = "0.13.6"
 # bytebuffer = "2.3.0"
 image = "0.25.10"
 rusb = "0.9.4"
@@ -27,15 +27,15 @@ ttf-parser = { version = "0.25.1", optional = true }
 chrono = { version = "0.4.46", optional = true }
 # typst-render currently using
 tiny-skia = "=0.12.0"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = [
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = [
     "env-filter",
 ], optional = true }
 typst-render = { version = "0.15.1", optional = true }
 # spin = { version = "0.12.3", optional = true }
 tempfile = { version = "3.27.0", optional = true }
 ureq = { version = "3.6.0", optional = true }
-tar = { version = "0.4.46", optional = true }
+tar = { version = "0.4.47", optional = true }
 flate2 = { version = "1.1.11", optional = true }
 deku = "0.21.0"
 derive_aliases = "0.4.7"
