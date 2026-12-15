@@ -294,6 +294,7 @@ impl PrintArgs {
     }
 }
 
+#[allow(dead_code)]
 /// 连接打印机、查询设备信息、执行 `body`，然后按固定顺序退出。
 ///
 /// 无论打印成功与否都会 `shutdown` + `tm.close()`，保证 worker 线程和 USB
@@ -301,7 +302,6 @@ impl PrintArgs {
 // dzprint_image / dzprint_typst 用这个函数连接并打印。
 // dzserver 也编译 common，但不用它：连接、错误重连和退出由 printer worker
 // 自己管理，所以 dzserver 构建里它是 dead_code。
-#[allow(dead_code)]
 pub async fn with_device<F>(args: &PrintArgs, body: F) -> anyhow::Result<()>
 where
     F: AsyncFnOnce(&Device, &printer::PrinterInfo) -> anyhow::Result<()>,

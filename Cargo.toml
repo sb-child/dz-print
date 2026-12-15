@@ -1,6 +1,6 @@
 [package]
 name = "dz-print"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Third-party USB/Bluetooth Driver for Detonger(detonger.com) Printing Machines"
 authors = ["sbchild <sbchild0@gmail.com> <zinu5k7d1k2uzsxa@proton.me>"]
